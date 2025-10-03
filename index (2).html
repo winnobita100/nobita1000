@@ -1,0 +1,554 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1.0,maximum-scale=1.0,user-scalable=no" />
+  <title>Brick Breaker - Mobile (HTML)</title>
+  <style>
+    :root{
+      --bg:#0f1113;
+      --panel:#0b0c0d;
+      --text:#fff;
+      --accent:#66ccff;
+    }
+    html,body{height:100%;margin:0;font-family:Inter,Arial, Helvetica, sans-serif;background:var(--bg);color:var(--text);}
+    #game-wrapper{display:flex;flex-direction:column;align-items:center;justify-content:flex-start;padding:12px;gap:12px;height:100vh;box-sizing:border-box;}
+    canvas{background:linear-gradient(180deg,#0b0c0d 0%, #0f1113 100%);border-radius:8px;touch-action:none;}
+    .hud{display:flex;gap:12px;align-items:center;}
+    .btn{padding:10px 16px;border-radius:8px;background:#222;color:#fff;border:none;font-size:16px;}
+    .btn:active{transform:translateY(1px)}
+    #info{font-size:16px}
+    #overlay{position:fixed;left:0;top:0;right:0;bottom:0;display:flex;align-items:center;justify-content:center;background:rgba(0,0,0,0.6);z-index:50;visibility:hidden;opacity:0;transition:0.18s;}
+    #overlay .panel{background:#0c0d10;padding:18px;border-radius:10px;min-width:260px;color:#fff;box-shadow:0 8px 30px rgba(0,0,0,0.6);}
+    #overlay.show{visibility:visible;opacity:1;}
+    .row{display:flex;gap:8px;justify-content:center;margin-top:8px;}
+    .small{font-size:14px;color:#bbb}
+    #footer{position:fixed;left:0;right:0;bottom:12px;display:flex;justify-content:center}
+  </style>
+</head>
+<body>
+  <div id="game-wrapper">
+    <h2 style="margin:0;letter-spacing:4px">BRICK BREAKER</h2>
+    <div class="hud">
+      <div id="info">Level: <span id="levelDisplay">0</span> &nbsp; Lives: <span id="livesDisplay">0</span></div>
+      <div style="width:20px"></div>
+      <button id="startBtn" class="btn">Start</button>
+      <button id="nextBtn" class="btn" style="display:none">Next Level</button>
+      <button id="restartBtn" class="btn" style="display:none">Play Again</button>
+    </div>
+
+    <canvas id="gameCanvas" width="540" height="720" style="max-width:100%;height:auto;"></canvas>
+
+    <div id="overlay">
+      <div class="panel" id="overlayPanel">
+        <div id="overlayTitle" style="font-size:18px;font-weight:600">Paused</div>
+        <div id="overlayMsg" class="small">Message</div>
+        <div class="row" id="overlayButtons"></div>
+      </div>
+    </div>
+  </div>
+
+  <!-- User's ad script (inserted as-is). It will be loaded but we will call show_9963873 at specific times. -->
+  <script src="//libtl.com/sdk.js" data-zone="9963873" data-sdk="show_9963873"></script>
+
+  <script>
+  /**
+   * Brick Breaker - HTML + JS (mobile touch drag)
+   * - 20 levels
+   * - 3 lives (chances) per level
+   * - Start button shows in-app interstitial then starts the game
+   * - On level complete -> shows rewarded ad (user reward callback) then moves to next level
+   * - On game over -> shows in-app interstitial then back to start (Play Again)
+   *
+   * Ad integration uses the provided snippets:
+   *  - Rewarded interstitial: show_9963873().then(...)
+   *  - In-App Interstitial: show_9963873({type:'inApp', inAppSettings:{...}})
+   *
+   * The code is defensive: if show_9963873 is not available, ads are skipped gracefully.
+   */
+
+  // ====== Game constants ======
+  const TOTAL_LEVELS = 20;
+  const LIVES_PER_LEVEL = 3;
+
+  // ====== Canvas & context ======
+  const canvas = document.getElementById('gameCanvas');
+  const ctx = canvas.getContext('2d');
+
+  // Scale for high-DPI
+  function resizeCanvasForDPR() {
+    const dpr = Math.min(window.devicePixelRatio || 1, 2);
+    const w = canvas.clientWidth;
+    const h = canvas.clientHeight;
+    canvas.width = Math.floor(w * dpr);
+    canvas.height = Math.floor(h * dpr);
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  }
+  // Ensure canvas displayed size vs actual size
+  function adaptCanvasSize() {
+    // We'll keep an aspect ratio close to 3:4 (540x720 default)
+    const maxWidth = Math.min(window.innerWidth - 24, 720);
+    let cw = maxWidth;
+    let ch = Math.floor((cw * 4) / 3);
+    if (ch > window.innerHeight - 160) {
+      ch = window.innerHeight - 160;
+      cw = Math.floor((ch * 3) / 4);
+    }
+    canvas.style.width = cw + 'px';
+    canvas.style.height = ch + 'px';
+    resizeCanvasForDPR();
+  }
+  window.addEventListener('resize', adaptCanvasSize);
+  adaptCanvasSize();
+
+  // ====== UI Elements ======
+  const startBtn = document.getElementById('startBtn');
+  const nextBtn = document.getElementById('nextBtn');
+  const restartBtn = document.getElementById('restartBtn');
+  const levelDisplay = document.getElementById('levelDisplay');
+  const livesDisplay = document.getElementById('livesDisplay');
+  const overlay = document.getElementById('overlay');
+  const overlayTitle = document.getElementById('overlayTitle');
+  const overlayMsg = document.getElementById('overlayMsg');
+  const overlayButtons = document.getElementById('overlayButtons');
+
+  // ====== Game state ======
+  let level = 1;
+  let lives = LIVES_PER_LEVEL;
+  let score = 0;
+  let running = false;
+  let bricks = [];
+  let ball = null;
+  let paddle = null;
+  let animationFrame = null;
+
+  // Settings per level (you can tune these)
+  function getLevelConfig(l) {
+    // Increase difficulty gradually
+    const rows = Math.min(1 + Math.floor((l+1) / 2), 6); // up to 6 color rows
+    const cols = 7 + Math.floor((l-1)/4); // slowly increase columns
+    const brickWidthRatio = 0.86 / cols; // fraction of canvas width used by bricks/layout
+    const ballSpeed = 4 + (l-1) * 0.12; // slightly increase speed
+    return { rows, cols, ballSpeed, brickPadding:8, brickTopOffset:60 };
+  }
+
+  // ====== Ad wrappers (defensive) ======
+  function showInAppAd() {
+    // Use provided in-app interstitial snippet with settings
+    if (typeof show_9963873 === 'function') {
+      try {
+        // Example settings from your snippet
+        show_9963873({
+          type: 'inApp',
+          inAppSettings: {
+            frequency: 2,
+            capping: 0.1,
+            interval: 30,
+            timeout: 5,
+            everyPage: false
+          }
+        });
+      } catch (e) {
+        console.warn('In-app ad error:', e);
+      }
+    } else {
+      // Ad library not loaded or not available - skip silently
+      console.info('In-app ad not available (skipped).');
+    }
+  }
+
+  function showRewardedAd(onReward = ()=>{}) {
+    if (typeof show_9963873 === 'function') {
+      try {
+        show_9963873().then(() => {
+          // reward callback
+          try { onReward(); } catch(e){ console.warn(e); }
+          alert('You have seen an ad!'); // keep the original callback behavior per your snippet
+        }).catch(err => {
+          console.warn('Reward ad promise rejected:', err);
+          // fallback to immediate proceed
+          onReward();
+        });
+      } catch (e) {
+        console.warn('Rewarded ad error:', e);
+        onReward();
+      }
+    } else {
+      console.info('Rewarded ad not available (skipped).');
+      onReward();
+    }
+  }
+
+  // ====== Game objects ======
+  class Paddle {
+    constructor() {
+      this.width = Math.max(60, canvas.width / (window.devicePixelRatio||1) * 0.18);
+      this.height = 12;
+      this.x = (canvas.width / (window.devicePixelRatio||1) - this.width) / 2;
+      this.y = canvas.height / (window.devicePixelRatio||1) - 50;
+      this.color = '#ffffff';
+      this.dragging = false;
+    }
+    draw() {
+      ctx.fillStyle = this.color;
+      ctx.fillRect(this.x, this.y, this.width, this.height);
+      // rounded corners look nicer
+      ctx.strokeStyle = 'rgba(0,0,0,0.2)';
+      ctx.strokeRect(this.x, this.y, this.width, this.height);
+    }
+  }
+
+  class Ball {
+    constructor(speed) {
+      this.radius = 8;
+      this.x = canvas.width/(window.devicePixelRatio||1)/2;
+      this.y = canvas.height/(window.devicePixelRatio||1) - 70;
+      this.speed = speed;
+      // start angle slightly upward
+      this.vx = speed * (Math.random() > 0.5 ? 0.6 : -0.6);
+      this.vy = -Math.abs(speed);
+      this.color = '#ffffff';
+    }
+    draw(){
+      ctx.beginPath();
+      ctx.arc(this.x, this.y, this.radius, 0, Math.PI*2);
+      ctx.fillStyle = this.color;
+      ctx.fill();
+      ctx.closePath();
+    }
+  }
+
+  class Brick {
+    constructor(x,y,w,h,color,hitPoints=1) {
+      this.x = x; this.y = y; this.w = w; this.h = h; this.color = color; this.alive = true; this.hp = hitPoints;
+    }
+    draw() {
+      if (!this.alive) return;
+      // block with slight bevel
+      ctx.fillStyle = this.color;
+      roundRect(ctx, this.x, this.y, this.w, this.h, 6, true, false);
+      ctx.strokeStyle = 'rgba(0,0,0,0.15)';
+      ctx.strokeRect(this.x, this.y, this.w, this.h);
+    }
+  }
+
+  // Rounded rect helper
+  function roundRect(ctx,x,y,w,h,r,fill,stroke){
+    if (typeof r === 'undefined') r = 5;
+    ctx.beginPath();
+    ctx.moveTo(x+r,y);
+    ctx.arcTo(x+w,y,x+w,y+h,r);
+    ctx.arcTo(x+w,y+h,x,y+h,r);
+    ctx.arcTo(x,y+h,x,y,r);
+    ctx.arcTo(x,y,x+w,y,r);
+    ctx.closePath();
+    if(fill) ctx.fill();
+    if(stroke) ctx.stroke();
+  }
+
+  // Colors for rows
+  const ROW_COLORS = ['#ff5252','#ff9800','#ffeb3b','#4caf50','#03a9f4','#9c27b0'];
+
+  // ====== Build bricks per level ======
+  function buildBricksForLevel(l) {
+    bricks = [];
+    const cfg = getLevelConfig(l);
+    const cols = cfg.cols;
+    const rows = cfg.rows;
+    const padding = cfg.brickPadding;
+    const topOffset = cfg.brickTopOffset;
+    // compute brick width to fit horizontally with small margins
+    const totalPaddingX = padding * (cols + 1);
+    const availableW = (canvas.width/(window.devicePixelRatio||1)) * 0.92; // leave margins
+    const brickWidth = (availableW - totalPaddingX) / cols;
+    const brickHeight = Math.max(18, Math.floor(brickWidth * 0.45));
+    const leftOffset = ((canvas.width/(window.devicePixelRatio||1)) - (brickWidth*cols + padding*(cols-1))) / 2;
+    for (let r=0;r<rows;r++){
+      for (let c=0;c<cols;c++){
+        const x = leftOffset + c*(brickWidth + padding);
+        const y = topOffset + r*(brickHeight + padding);
+        const color = ROW_COLORS[r % ROW_COLORS.length];
+        // Optionally increase hit points on later levels
+        const hp = (l > 12 && r % 2 === 0) ? 2 : 1;
+        bricks.push(new Brick(x,y,brickWidth,brickHeight,color,hp));
+      }
+    }
+  }
+
+  // ====== Collision detection helpers ======
+  function rectCircleCollision(cx, cy, r, rx, ry, rw, rh) {
+    const closestX = clamp(cx, rx, rx + rw);
+    const closestY = clamp(cy, ry, ry + rh);
+    const dx = cx - closestX;
+    const dy = cy - closestY;
+    return (dx*dx + dy*dy) <= r*r;
+  }
+  function clamp(v,a,b){ return Math.max(a, Math.min(b, v)); }
+
+  // ====== Game lifecycle functions ======
+  function resetLevelState(l) {
+    const cfg = getLevelConfig(l);
+    paddle = new Paddle();
+    ball = new Ball(cfg.ballSpeed);
+    buildBricksForLevel(l);
+    lives = LIVES_PER_LEVEL;
+    levelDisplay.textContent = l;
+    livesDisplay.textContent = lives;
+  }
+
+  function startLevel(l) {
+    running = true;
+    level = l;
+    resetLevelState(l);
+    startGameLoop();
+  }
+
+  function startGameLoop() {
+    if (animationFrame) cancelAnimationFrame(animationFrame);
+    animationFrame = requestAnimationFrame(loop);
+  }
+
+  function stopGameLoop() {
+    running = false;
+    if (animationFrame) { cancelAnimationFrame(animationFrame); animationFrame = null; }
+  }
+
+  function endLevelComplete() {
+    // stop and show Next Level button
+    stopGameLoop();
+    nextBtn.style.display = level < TOTAL_LEVELS ? 'inline-block' : 'none';
+    restartBtn.style.display = level >= TOTAL_LEVELS ? 'inline-block' : 'none';
+    // Show overlay
+    showOverlay('Level Complete', `You cleared level ${level}.`, [
+      { text: 'Next Level', action: ()=>onNextLevelClicked(), showOnMobile:true, visible: level < TOTAL_LEVELS },
+      { text: 'Main Menu', action: ()=>backToMenu(), visible:true }
+    ]);
+  }
+
+  function onNextLevelClicked() {
+    hideOverlay();
+    nextBtn.style.display = 'none';
+    // Rewarded ad before moving to next level
+    showRewardedAd(() => {
+      // after ad (or if ad skipped), start next level
+      const next = Math.min(level + 1, TOTAL_LEVELS);
+      startLevel(next);
+    });
+  }
+
+  function onGameOver() {
+    stopGameLoop();
+    restartBtn.style.display = 'inline-block';
+    showOverlay('Game Over', `You have no more lives on level ${level}.`, [
+      { text: 'Play Again', action: ()=>onPlayAgain(), visible:true },
+      { text: 'Main Menu', action: ()=>backToMenu(), visible:true }
+    ]);
+    // Show in-app ad before returning to menu or restart - call but do not block UI
+    showInAppAd();
+  }
+
+  function onPlayAgain() {
+    hideOverlay();
+    restartBtn.style.display = 'none';
+    // restart the same level from scratch with fresh lives
+    startLevel(level);
+  }
+
+  function backToMenu() {
+    hideOverlay();
+    stopGameLoop();
+    level = 0;
+    running = false;
+    nextBtn.style.display = 'none';
+    restartBtn.style.display = 'none';
+    startBtn.style.display = 'inline-block';
+    levelDisplay.textContent = '0';
+    livesDisplay.textContent = '0';
+  }
+
+  // Overlay helper
+  function showOverlay(title, msg, buttons=[]) {
+    overlayTitle.textContent = title;
+    overlayMsg.textContent = msg;
+    overlayButtons.innerHTML = '';
+    buttons.forEach(btn => {
+      if (btn.visible === false) return;
+      const b = document.createElement('button');
+      b.className = 'btn';
+      b.textContent = btn.text;
+      b.addEventListener('click', btn.action);
+      overlayButtons.appendChild(b);
+    });
+    overlay.classList.add('show');
+  }
+  function hideOverlay() {
+    overlay.classList.remove('show');
+  }
+
+  // ====== Main game loop ======
+  function loop() {
+    update();
+    draw();
+    if (running) animationFrame = requestAnimationFrame(loop);
+  }
+
+  function update() {
+    if (!ball || !paddle) return;
+    // Move ball
+    ball.x += ball.vx;
+    ball.y += ball.vy;
+
+    const cw = canvas.width/(window.devicePixelRatio||1);
+    const ch = canvas.height/(window.devicePixelRatio||1);
+
+    // Wall collisions
+    if (ball.x - ball.radius <= 0) { ball.x = ball.radius; ball.vx = -ball.vx; }
+    if (ball.x + ball.radius >= cw) { ball.x = cw - ball.radius; ball.vx = -ball.vx; }
+    if (ball.y - ball.radius <= 0) { ball.y = ball.radius; ball.vy = -ball.vy; }
+
+    // Paddle collision (simple)
+    if (rectCircleCollision(ball.x, ball.y, ball.radius, paddle.x, paddle.y, paddle.width, paddle.height)) {
+      ball.y = paddle.y - ball.radius - 1;
+      // reflect with angle based on where it hits the paddle
+      const hitPos = (ball.x - (paddle.x + paddle.width/2)) / (paddle.width/2); // -1 .. 1
+      const speed = Math.hypot(ball.vx, ball.vy);
+      const angle = hitPos * (Math.PI/3); // up to 60 degrees
+      ball.vx = speed * Math.sin(angle);
+      ball.vy = -Math.abs(speed * Math.cos(angle));
+    }
+
+    // Brick collisions
+    for (let b of bricks) {
+      if (!b.alive) continue;
+      if (rectCircleCollision(ball.x, ball.y, ball.radius, b.x, b.y, b.w, b.h)) {
+        // simple approach: invert vertical velocity and damage brick
+        ball.vy = -ball.vy;
+        b.hp -= 1;
+        if (b.hp <= 0) {
+          b.alive = false;
+          score += 10;
+        }
+        break;
+      }
+    }
+
+    // Ball falls below paddle
+    if (ball.y - ball.radius > ch) {
+      lives -= 1;
+      livesDisplay.textContent = lives;
+      if (lives <= 0) {
+        onGameOver();
+      } else {
+        // reset ball and paddle positions for the same level attempt
+        paddle = new Paddle();
+        const cfg = getLevelConfig(level);
+        ball = new Ball(cfg.ballSpeed);
+      }
+    }
+
+    // Check if all bricks dead
+    const remaining = bricks.filter(b=>b.alive);
+    if (remaining.length === 0) {
+      // Level complete
+      endLevelComplete();
+    }
+  }
+
+  function draw() {
+    // clear
+    ctx.clearRect(0,0,canvas.width,canvas.height);
+    const cw = canvas.width/(window.devicePixelRatio||1);
+    const ch = canvas.height/(window.devicePixelRatio||1);
+
+    // draw bricks
+    for (let b of bricks) b.draw();
+
+    // draw paddle and ball
+    if (paddle) paddle.draw();
+    if (ball) ball.draw();
+
+    // draw HUD small
+    ctx.font = '12px Arial';
+    ctx.fillStyle = 'rgba(255,255,255,0.7)';
+    ctx.fillText('Score: ' + score, 10, 18);
+  }
+
+  // ====== Input: Drag paddle (mouse + touch) ======
+  let dragging = false;
+  let dragOffsetX = 0;
+
+  function startDrag(clientX) {
+    const rect = canvas.getBoundingClientRect();
+    const x = clientX - rect.left;
+    // if pointer is over paddle, start dragging
+    if (paddle && x >= paddle.x && x <= paddle.x + paddle.width) {
+      dragging = true;
+      dragOffsetX = x - paddle.x;
+      // prevent default scrolling
+    } else {
+      // If user touches elsewhere on screen, treat as direct set position
+      if (paddle) {
+        paddle.x = clamp(x - paddle.width/2, 0, canvas.width/(window.devicePixelRatio||1) - paddle.width);
+      }
+    }
+  }
+  function moveDrag(clientX) {
+    if (!dragging || !paddle) return;
+    const rect = canvas.getBoundingClientRect();
+    const x = clientX - rect.left;
+    paddle.x = clamp(x - dragOffsetX, 0, canvas.width/(window.devicePixelRatio||1) - paddle.width);
+  }
+  function endDrag() { dragging = false; }
+
+  // Touch events
+  canvas.addEventListener('touchstart', e => {
+    e.preventDefault();
+    const t = e.changedTouches[0];
+    startDrag(t.clientX);
+  }, {passive:false});
+  canvas.addEventListener('touchmove', e => {
+    e.preventDefault();
+    const t = e.changedTouches[0];
+    moveDrag(t.clientX);
+  }, {passive:false});
+  canvas.addEventListener('touchend', e => { e.preventDefault(); endDrag(); }, {passive:false});
+
+  // Mouse events (for desktop)
+  canvas.addEventListener('mousedown', e => { e.preventDefault(); startDrag(e.clientX); });
+  window.addEventListener('mousemove', e => { moveDrag(e.clientX); });
+  window.addEventListener('mouseup', e => { endDrag(); });
+
+  // Also support pointer events for some browsers
+  canvas.addEventListener('pointerdown', e => { e.preventDefault(); startDrag(e.clientX); });
+  window.addEventListener('pointermove', e => { moveDrag(e.clientX); });
+  window.addEventListener('pointerup', e => { endDrag(); });
+
+  // ====== Button handlers ======
+  startBtn.addEventListener('click', ()=> {
+    // Show in-app ad before starting the game (non-blocking)
+    // We'll call ad and then start the first level whether or not ad is available.
+    // If you prefer to wait until ad promise resolves, we can change that.
+    showInAppAd();
+    startBtn.style.display = 'none';
+    nextBtn.style.display = 'none';
+    restartBtn.style.display = 'none';
+    startLevel(1);
+  });
+
+  nextBtn.addEventListener('click', ()=> {
+    onNextLevelClicked();
+  });
+
+  restartBtn.addEventListener('click', ()=> {
+    onPlayAgain();
+  });
+
+  // On load: show initial menu state
+  backToMenu();
+
+  // Prevent scroll while interacting
+  document.body.addEventListener('touchmove', function(e){ if (dragging) e.preventDefault(); }, {passive:false});
+
+  </script>
+</body>
+</html>
